@@ -117,13 +117,16 @@ impl NvidiaBackend {
 
         let length = size.max(4096);
         let kind = self.handle_kinds.get(&handle).copied();
-        let pgprot = match kind {
-            Some(DeviceKind::Gpu(_)) if length <= 0x10000 => crate::shm::PgprotKind::Uncached,
-            Some(DeviceKind::Gpu(_)) | Some(DeviceKind::Dri(_)) => {
-                crate::shm::PgprotKind::WriteCombine
-            }
-            _ => crate::shm::PgprotKind::WriteBack,
-        };
+        let pgprot = self
+            .armed_fd_pgprot
+            .remove(&handle)
+            .unwrap_or_else(|| match kind {
+                Some(DeviceKind::Gpu(_)) if length <= 0x10000 => crate::shm::PgprotKind::Uncached,
+                Some(DeviceKind::Gpu(_)) | Some(DeviceKind::Dri(_)) => {
+                    crate::shm::PgprotKind::WriteCombine
+                }
+                _ => crate::shm::PgprotKind::WriteBack,
+            });
 
         // On a DRM node the guest's offset is a real position in the file --
         // GEM_MAP_OFFSET issued it, on this very descriptor -- and the object's

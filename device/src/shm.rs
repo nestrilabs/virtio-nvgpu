@@ -282,6 +282,9 @@ impl ShmAllocator {
     }
 
     /// 1 GiB shared window where all caching classes draw from a single pool.
+    ///
+    /// Page 0 is reserved so `NV_ESC_RM_MAP_MEMORY` never hands out offset 0
+    /// (`pLinearAddress = NULL`) to guest userspace.
     pub fn with_default_zones() -> Self {
         let total = ZoneConfig::default_1gib().total();
         let mut alloc = Self::new(ZoneConfig {
@@ -289,6 +292,7 @@ impl ShmAllocator {
             wc_size: 0,
             wb_size: 0,
         });
+        alloc.uc = Zone::new(PAGE_SIZE, total - PAGE_SIZE);
         alloc.unified = true;
         alloc
     }
@@ -623,15 +627,17 @@ mod tests {
     fn default_zones_share_full_1gib_window() {
         let mut a = ShmAllocator::with_default_zones();
         let big_wb = a.alloc(512 * 1024 * 1024, PgprotKind::WriteBack).unwrap();
+        assert_ne!(big_wb.offset, 0, "offset 0 is reserved so pLinearAddress is never NULL");
         let med_wb = a.alloc(128 * 1024 * 1024, PgprotKind::WriteBack).unwrap();
         let wc = a.alloc(128 * 1024 * 1024, PgprotKind::WriteCombine).unwrap();
         let uc = a.alloc(64 * 1024 * 1024, PgprotKind::Uncached).unwrap();
-        assert_eq!(a.free_bytes(), (192 * 1024 * 1024, 192 * 1024 * 1024, 192 * 1024 * 1024));
+        let rem = 192 * 1024 * 1024 - PAGE_SIZE;
+        assert_eq!(a.free_bytes(), (rem, rem, rem));
         a.free(&big_wb).unwrap();
         a.free(&med_wb).unwrap();
         a.free(&wc).unwrap();
         a.free(&uc).unwrap();
-        let full = 1024 * 1024 * 1024;
+        let full = 1024 * 1024 * 1024 - PAGE_SIZE;
         assert_eq!(a.free_bytes(), (full, full, full));
     }
 }

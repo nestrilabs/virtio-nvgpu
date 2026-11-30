@@ -338,6 +338,15 @@ pub struct NvidiaBackend {
     /// Host NVIDIA PCI memory BARs, used to distinguish MMIO/VRAM from system RAM
     /// when `NV_ESC_RM_MAP_MEMORY` leaves `CACHING_TYPE_CACHED` (0) in flags.
     pci_bars: Vec<PciBar>,
+    /// Per-allocation CPU cache attribute recorded at allocation time
+    /// (`NVOS32_ATTR_COHERENCY` / `NVOS02_FLAGS_COHERENCY`), keyed by
+    /// `(hClient, hObject)`. Required so non-snooped WC/UC system-memory
+    /// allocations are not mapped `WriteBack` in the guest when
+    /// `NV_ESC_RM_MAP_MEMORY` leaves `CACHING_TYPE_CACHED` (0) in flags.
+    mem_pgprot: std::collections::HashMap<(u32, u32), crate::shm::PgprotKind>,
+    /// Coherency armed on a guest fd by `NV_ESC_RM_ALLOC_MEMORY` when it
+    /// carries an embedded descriptor, consumed by `map_unrecorded`.
+    armed_fd_pgprot: std::collections::HashMap<u64, crate::shm::PgprotKind>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -471,6 +480,8 @@ impl NvidiaBackend {
             abi: None,
             host: Box::new(RealHost),
             pci_bars: discover_nvidia_pci_bars(),
+            mem_pgprot: std::collections::HashMap::new(),
+            armed_fd_pgprot: std::collections::HashMap::new(),
         }
     }
 

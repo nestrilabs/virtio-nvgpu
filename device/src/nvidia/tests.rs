@@ -1107,7 +1107,9 @@ mod tests {
             Ok(())
         }
         fn withdraw(&self, _: u64, _: u64) -> crate::error::Result<()> {
-            unreachable!("RM unmap restores the allocator's backing directly")
+            // In-process test window shares `be.shm.base_ptr()`, so `shm.free`
+            // restores the memfd backing right after withdraw.
+            Ok(())
         }
     }
 

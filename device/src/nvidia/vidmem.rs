@@ -29,16 +29,40 @@
 use super::*;
 use abi::vidmem::{Alloc, Layout, Role};
 
+const ESC_RM_ALLOC_MEMORY: u32 = 0x27;
 const ESC_RM_FREE: u32 = 0x29;
 const ESC_RM_CONTROL: u32 = 0x2a;
 const ESC_RM_ALLOC: u32 = 0x2b;
 const ESC_RM_DUP_OBJECT: u32 = 0x34;
 const ESC_VID_HEAP_CONTROL: u32 = 0x4a;
 
+/// RM classes whose `NV_ESC_RM_ALLOC` nested parameter block is
+/// `NV_MEMORY_ALLOCATION_PARAMS`.
+const NV01_MEMORY_SYSTEM: u32 = 0x3e;
+const NV01_MEMORY_LOCAL_PRIVILEGED: u32 = 0x3f;
 /// The class whose allocation takes video memory through RM_ALLOC.
 const NV01_MEMORY_LOCAL_USER: u32 = 0x40;
+const NV01_MEMORY_DEVICELESS: u32 = 0x90ce;
 /// Its parameters, `NV_MEMORY_ALLOCATION_PARAMS`, travel as the nested block.
 const NVOS21_STATUS: usize = 28;
+
+/// Map `NVOS32_ATTR_COHERENCY` (bits 31:29) or `NVOS02_FLAGS_COHERENCY`
+/// (bits 15:12) to the host CPU mapping attribute RM assigns to the object.
+///
+/// Mirrors `mem.c` in NVIDIA's open kernel modules:
+/// - `0` (`UNCACHED`) -> `Uncached`
+/// - `2` (`WRITE_COMBINE`) -> `WriteCombine`
+/// - `1` (`CACHED`), `3` (`WRITE_THROUGH`), `4` (`WRITE_PROTECT`),
+///   `5` (`WRITE_BACK`) -> `WriteBack`
+pub(super) fn coherency_to_pgprot(coherency: u32) -> crate::shm::PgprotKind {
+    use crate::shm::PgprotKind;
+    match coherency {
+        0 => PgprotKind::Uncached,
+        2 => PgprotKind::WriteCombine,
+        1 | 3 | 4 | 5 => PgprotKind::WriteBack,
+        _ => PgprotKind::Uncached,
+    }
+}
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
@@ -304,6 +328,125 @@ impl NvidiaBackend {
             _ => {}
         }
     }
+
+    /// Track per-allocation CPU cache attributes (`NVOS32_ATTR_COHERENCY` and
+    /// `NVOS02_FLAGS_COHERENCY`) across allocation, duplication, and free so
+    /// `NV_ESC_RM_MAP_MEMORY` and `map_unrecorded` assign the exact `pgprot`
+    /// the host RM chose for system memory.
+    ///
+    /// Uses the selected layout even when fallback (`!exact`): the `NVOS32`
+    /// and `NV_MEMORY_ALLOCATION_PARAMS` field offsets are stable across
+    /// releases, unlike `FB_INFO` index numbers.
+    pub(super) fn note_mem_coherency(&mut self, payload: &[u8], resp: &[u8]) {
+        if payload.len() < size_of::<IoctlReq>() {
+            return;
+        }
+        let req = read_struct::<IoctlReq>(payload, 0);
+        if (req.cmd >> 8) & 0xFF != b'F' as u32 {
+            return;
+        }
+        let head = size_of::<MsgHeader>() + size_of::<IoctlResp>();
+        if resp.len() < head || read_struct::<MsgHeader>(resp, 0).status != 0 {
+            return;
+        }
+        let r = read_struct::<IoctlResp>(resp, size_of::<MsgHeader>());
+        let (data_len, nested_len) = (r.data_len as usize, r.nested_len as usize);
+        let Some(out) = resp.get(head..head + data_len + nested_len) else {
+            return;
+        };
+        let (top, nested) = out.split_at(data_len);
+        let w = |b: &[u8], at: usize| u32_at(b, at).unwrap_or(u32::MAX);
+
+        match req.cmd & 0xFF {
+            ESC_RM_ALLOC_MEMORY if data_len >= 44 => {
+                // NVOS02_PARAMETERS: hRoot(0), hObjectParent(4), hObjectNew(8),
+                // hClass(12), flags(16), pMemory(24), limit(32), status(40),
+                // optional fd(48).
+                if w(top, 40) != NV_OK {
+                    return;
+                }
+                let (client, handle, flags) = (w(top, 0), w(top, 8), w(top, 16));
+                let pgprot = coherency_to_pgprot((flags >> 12) & 0xf);
+                self.mem_pgprot.insert((client, handle), pgprot);
+                if data_len >= 52 {
+                    let embedded = w(top, 48) as i32;
+                    if embedded >= 0 {
+                        self.armed_fd_pgprot.insert(embedded as u64, pgprot);
+                    }
+                }
+            }
+            ESC_RM_ALLOC if data_len >= NVOS21_STATUS + 4 => {
+                let Some(l) = self.vidmem.map(|s| s.layout) else {
+                    return;
+                };
+                let status = if data_len >= NVOS64_STATUS + 4 {
+                    w(top, NVOS64_STATUS)
+                } else {
+                    w(top, NVOS21_STATUS)
+                };
+                let (client, handle, class) = (w(top, 0), w(top, 8), w(top, 12));
+                if status != NV_OK
+                    || !matches!(
+                        class,
+                        NV01_MEMORY_SYSTEM
+                            | NV01_MEMORY_LOCAL_PRIVILEGED
+                            | NV01_MEMORY_LOCAL_USER
+                            | NV01_MEMORY_DEVICELESS
+                    )
+                {
+                    return;
+                }
+                let a = l.mem_alloc;
+                if let (Some(attr), Some(flags)) =
+                    (u32_at(nested, a.attr as usize), u32_at(nested, a.flags as usize))
+                {
+                    if flags & l.alloc_flags_virtual == 0 {
+                        let pgprot = coherency_to_pgprot((attr >> 29) & 0x7);
+                        self.mem_pgprot.insert((client, handle), pgprot);
+                    }
+                }
+            }
+            ESC_VID_HEAP_CONTROL => {
+                let Some(l) = self.vidmem.map(|s| s.layout) else {
+                    return;
+                };
+                if data_len < l.nvos32_size as usize || w(top, l.nvos32_status as usize) != NV_OK {
+                    return;
+                }
+                let function = w(top, l.nvos32_function as usize);
+                if let Some(a) = nvos32_alloc(l, function) {
+                    let (attr, flags) = (w(top, a.attr as usize), w(top, a.flags as usize));
+                    if flags & l.alloc_flags_virtual == 0 {
+                        let client = w(top, 0);
+                        let handle = w(top, a.h_memory as usize);
+                        let pgprot = coherency_to_pgprot((attr >> 29) & 0x7);
+                        self.mem_pgprot.insert((client, handle), pgprot);
+                    }
+                }
+            }
+            ESC_RM_DUP_OBJECT if data_len >= 28 => {
+                // NVOS55: hClient(0), hParent(4), hObject(8), hClientSrc(12),
+                // hObjectSrc(16), flags(20), status(24).
+                if w(top, 24) == NV_OK {
+                    if let Some(&pgprot) = self.mem_pgprot.get(&(w(top, 12), w(top, 16))) {
+                        self.mem_pgprot.insert((w(top, 0), w(top, 8)), pgprot);
+                    }
+                }
+            }
+            ESC_RM_FREE if data_len >= 16 => {
+                // NVOS00: hRoot(0), hObjectParent(4), hObjectOld(8), status(12).
+                if w(top, 12) == NV_OK {
+                    let (client, handle) = (w(top, 0), w(top, 8));
+                    if handle == client {
+                        self.mem_pgprot.retain(|&(c, _), _| c != client);
+                    } else {
+                        self.mem_pgprot.remove(&(client, handle));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +486,122 @@ mod tests {
         let mut list = Vec::new();
         entry(&mut list, l.index("HEAP_SIZE").unwrap(), 6 << 20);
         assert_eq!(clamp_fb_info(l, &mut list, 1000, 1 << 20, 1 << 20), 1);
+    }
+
+    #[test]
+    fn coherency_values_map_to_expected_pgprot() {
+        use crate::shm::PgprotKind;
+        assert_eq!(coherency_to_pgprot(0), PgprotKind::Uncached);
+        assert_eq!(coherency_to_pgprot(1), PgprotKind::WriteBack);
+        assert_eq!(coherency_to_pgprot(2), PgprotKind::WriteCombine);
+        assert_eq!(coherency_to_pgprot(3), PgprotKind::WriteBack);
+        assert_eq!(coherency_to_pgprot(4), PgprotKind::WriteBack);
+        assert_eq!(coherency_to_pgprot(5), PgprotKind::WriteBack);
+    }
+
+    #[test]
+    fn note_mem_coherency_tracks_alloc_dup_and_free() {
+        use crate::shm::PgprotKind;
+        let mut be = NvidiaBackend::with_default_zones();
+        be.set_host_driver_version(abi::version::DriverVersion::new(620, 73, 4))
+            .unwrap();
+        let l = &abi::vidmem::v620_73_04::LAYOUT;
+
+        let make_pair = |escape: u32, top: &[u8], nested: &[u8]| {
+            let cmd = (b'F' as u32) << 8 | escape;
+            let req = IoctlReq {
+                cmd,
+                data_len: top.len() as u32,
+                nested_len: nested.len() as u32,
+                nested_offset: 0,
+                deep_len: 0,
+                deep_ptr_offset: 0,
+            };
+            let mut payload = vec![0u8; size_of::<IoctlReq>()];
+            write_struct(&mut payload, &req);
+
+            let hdr = MsgHeader::ok(MsgType::Ioctl, 1);
+            let ir = IoctlResp {
+                data_len: top.len() as u32,
+                nested_len: nested.len() as u32,
+                deep_len: 0,
+            };
+            let mut resp =
+                vec![0u8; size_of::<MsgHeader>() + size_of::<IoctlResp>() + top.len() + nested.len()];
+            let mut off = write_struct(&mut resp, &hdr);
+            off += write_struct(&mut resp[off..], &ir);
+            resp[off..off + top.len()].copy_from_slice(top);
+            resp[off + top.len()..].copy_from_slice(nested);
+            (payload, resp)
+        };
+
+        // VID_HEAP_CONTROL sysmem allocation with WRITE_COMBINE (2 << 29).
+        let mut nvos32 = vec![0u8; l.nvos32_size as usize];
+        put_u32(&mut nvos32, 0, 0xc1d0_0001);
+        put_u32(&mut nvos32, l.nvos32_function as usize, l.nvos32_fn_alloc_size);
+        put_u32(&mut nvos32, l.nvos32_alloc_size.h_memory as usize, 0x71f);
+        put_u32(&mut nvos32, l.nvos32_alloc_size.attr as usize, 2 << 29);
+        let (p, r) = make_pair(ESC_VID_HEAP_CONTROL, &nvos32, &[]);
+        be.note_mem_coherency(&p, &r);
+        assert_eq!(
+            be.mem_pgprot.get(&(0xc1d0_0001, 0x71f)),
+            Some(&PgprotKind::WriteCombine)
+        );
+
+        // RM_ALLOC NV01_MEMORY_SYSTEM with CACHED (1 << 29).
+        let mut nvos64 = vec![0u8; 48];
+        put_u32(&mut nvos64, 0, 0xc1d0_0001);
+        put_u32(&mut nvos64, 8, 0x720);
+        put_u32(&mut nvos64, 12, NV01_MEMORY_SYSTEM);
+        let mut mem_params = vec![0u8; l.mem_alloc_size as usize];
+        put_u32(&mut mem_params, l.mem_alloc.attr as usize, 1 << 29);
+        let (p, r) = make_pair(ESC_RM_ALLOC, &nvos64, &mem_params);
+        be.note_mem_coherency(&p, &r);
+        assert_eq!(
+            be.mem_pgprot.get(&(0xc1d0_0001, 0x720)),
+            Some(&PgprotKind::WriteBack)
+        );
+
+        // RM_ALLOC_MEMORY with UNCACHED (0 << 12) and embedded fd handle 42.
+        let mut nvos02 = vec![0u8; 56];
+        put_u32(&mut nvos02, 0, 0xc1d0_0001);
+        put_u32(&mut nvos02, 8, 0x721);
+        put_u32(&mut nvos02, 16, 0 << 12);
+        put_u32(&mut nvos02, 48, 42);
+        let (p, r) = make_pair(ESC_RM_ALLOC_MEMORY, &nvos02, &[]);
+        be.note_mem_coherency(&p, &r);
+        assert_eq!(
+            be.mem_pgprot.get(&(0xc1d0_0001, 0x721)),
+            Some(&PgprotKind::Uncached)
+        );
+        assert_eq!(be.armed_fd_pgprot.get(&42), Some(&PgprotKind::Uncached));
+
+        // RM_DUP_OBJECT propagates WriteCombine to another client/handle.
+        let mut nvos55 = vec![0u8; 28];
+        put_u32(&mut nvos55, 0, 0xc1d0_0002);
+        put_u32(&mut nvos55, 8, 0x800);
+        put_u32(&mut nvos55, 12, 0xc1d0_0001);
+        put_u32(&mut nvos55, 16, 0x71f);
+        let (p, r) = make_pair(ESC_RM_DUP_OBJECT, &nvos55, &[]);
+        be.note_mem_coherency(&p, &r);
+        assert_eq!(
+            be.mem_pgprot.get(&(0xc1d0_0002, 0x800)),
+            Some(&PgprotKind::WriteCombine)
+        );
+
+        // RM_FREE removes single object, and freeing client removes the rest.
+        let mut nvos00 = vec![0u8; 16];
+        put_u32(&mut nvos00, 0, 0xc1d0_0001);
+        put_u32(&mut nvos00, 8, 0x71f);
+        let (p, r) = make_pair(ESC_RM_FREE, &nvos00, &[]);
+        be.note_mem_coherency(&p, &r);
+        assert!(!be.mem_pgprot.contains_key(&(0xc1d0_0001, 0x71f)));
+        assert!(be.mem_pgprot.contains_key(&(0xc1d0_0001, 0x720)));
+
+        put_u32(&mut nvos00, 8, 0xc1d0_0001);
+        let (p, r) = make_pair(ESC_RM_FREE, &nvos00, &[]);
+        be.note_mem_coherency(&p, &r);
+        assert!(!be.mem_pgprot.contains_key(&(0xc1d0_0001, 0x720)));
+        assert!(be.mem_pgprot.contains_key(&(0xc1d0_0002, 0x800)));
     }
 }

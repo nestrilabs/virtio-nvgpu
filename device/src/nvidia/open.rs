@@ -99,6 +99,12 @@ impl NvidiaBackend {
                 entry.region.offset,
                 entry.region.length
             );
+            if let Some(window) = self.window.as_ref() {
+                let len = entry.region.length.div_ceil(4096) * 4096;
+                if let Err(e) = window.withdraw(entry.region.offset, len) {
+                    log::warn!("close handle={handle}: window withdraw failed: {e}");
+                }
+            }
             if let Err(e) = self.shm.free(&entry.region) {
                 log::warn!("close handle={handle}: SHM free failed: {e}");
             }
@@ -110,9 +116,13 @@ impl NvidiaBackend {
             self.drop_pools_for_file(handle);
         }
 
+        self.armed_fd_pgprot.remove(&handle);
+
         // RM frees every client made on a control file when it closes.
         if self.handle_kinds.get(&handle) == Some(&DeviceKind::Ctl) {
-            self.vram.file_closed(handle);
+            for client in self.vram.file_closed(handle) {
+                self.mem_pgprot.retain(|&(c, _), _| c != client);
+            }
         }
 
         // Guest memory this file registered with RM. RM has let go of it by

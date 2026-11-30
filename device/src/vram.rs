@@ -246,10 +246,13 @@ impl Vram {
     }
 
     /// The open file `file` was closed: RM frees every client made on it.
-    pub fn file_closed(&mut self, file: u64) {
-        for client in self.files.remove(&file).unwrap_or_default() {
+    /// Returns the freed client handles.
+    pub fn file_closed(&mut self, file: u64) -> Vec<Client> {
+        let clients = self.files.remove(&file).unwrap_or_default();
+        for &client in &clients {
             self.freed(client, client);
         }
+        clients
     }
 
     fn drop_object(&mut self, client: Client, handle: Handle) {

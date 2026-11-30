@@ -272,14 +272,17 @@ impl NvidiaBackend {
         let h_client = u32::from_le_bytes(param_buf[0..4].try_into().unwrap());
         let h_memory = u32::from_le_bytes(param_buf[8..12].try_into().unwrap());
 
-        // --- Step 4: Determine pgprot from caching type and physical range ---
+        // --- Step 4: Determine pgprot from caching type, physical range, and
+        //             allocation coherency ---
         //
         // The host driver often leaves `CACHING_TYPE_CACHED` (0) in flags even
-        // when the mapped object lives in PCI BAR0 (MMIO registers) or BAR1
-        // (VRAM/doorbells). System RAM mapped through `/dev/nvidiactl` or
-        // `/dev/nvidia0` stays write-back so CPU stores without `sfence` remain
-        // coherent with GPU DMA, while BAR0 registers get uncached and BAR1
-        // gets uncached (small doorbell windows) or write-combine (VRAM).
+        // when the mapped object lives in PCI BAR0 (MMIO registers), BAR1
+        // (VRAM/doorbells), or non-snooped WC/UC system memory. Mapping
+        // non-snooped WC/UC sysmem as WriteBack causes CPU stores to sit in
+        // guest caches invisible to GPU DMA (and vice versa), stalling the GPU
+        // silently. Use BAR classification for MMIO/VRAM and the tracked
+        // allocation coherency (`NVOS32_ATTR_COHERENCY`/`NVOS02_FLAGS_COHERENCY`)
+        // for system memory.
 
         let caching_type = (flags >> FLAGS_CACHING_TYPE_SHIFT) & FLAGS_CACHING_TYPE_MASK;
 
@@ -297,7 +300,17 @@ impl NvidiaBackend {
                             PgprotKind::WriteCombine
                         }
                     }
-                    None => PgprotKind::WriteBack,
+                    None => self
+                        .mem_pgprot
+                        .get(&(h_client, h_memory))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            log::debug!(
+                                "map_memory: untracked sysmem client={h_client:#x} \
+                                 mem={h_memory:#x} len={length:#x}, defaulting to WriteBack"
+                            );
+                            PgprotKind::WriteBack
+                        }),
                 }
             }
             other => {
@@ -461,8 +474,15 @@ impl NvidiaBackend {
         log::debug!("UNMAP_MEMORY: host status=0x{:x}", status);
 
         if status == 0 {
-            // Host unmap succeeded -- restore the SHM backing and return the
-            // extent to its zone, so the space can serve a later mapping.
+            // Host unmap succeeded -- withdraw the host VMA from the VMM's
+            // window and return the extent to its zone so the space can serve
+            // a later mapping without leaving stale host VMAs pinned.
+            if let Some(window) = self.window.as_ref() {
+                let len = entry.region.length.div_ceil(4096) * 4096;
+                if let Err(e) = window.withdraw(entry.region.offset, len) {
+                    log::warn!("UNMAP_MEMORY: window withdraw failed: {e} (non-fatal)");
+                }
+            }
             if let Err(e) = self.shm.free(&entry.region) {
                 log::warn!("UNMAP_MEMORY: SHM free failed: {} (non-fatal)", e);
             }
