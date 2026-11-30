@@ -36,6 +36,7 @@ pub mod v580_178_04;
 pub mod v595_104_02;
 pub mod v595_71_05;
 pub mod v615_71_09;
+pub mod v620_73_04;
 
 use crate::version::DriverVersion;
 
@@ -170,6 +171,7 @@ static PROFILES: &[(DriverVersion, &Layout)] = &[
     (DriverVersion::new(595, 71, 5), &v595_71_05::LAYOUT),
     (DriverVersion::new(595, 104, 2), &v595_104_02::LAYOUT),
     (DriverVersion::new(615, 71, 9), &v615_71_09::LAYOUT),
+    (DriverVersion::new(620, 73, 4), &v620_73_04::LAYOUT),
 ];
 
 /// The layout for `v`: its own, or the nearest older release's.

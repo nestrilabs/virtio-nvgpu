@@ -30,6 +30,7 @@ pub mod v580_178_04;
 pub mod v595_104_02;
 pub mod v595_71_05;
 pub mod v615_71_09;
+pub mod v620_73_04;
 
 use crate::version::DriverVersion;
 
@@ -153,6 +154,10 @@ static PROFILES: &[Profile] = &[
     Profile {
         version: DriverVersion::new(615, 71, 9),
         table: || v615_71_09::TABLE,
+    },
+    Profile {
+        version: DriverVersion::new(620, 73, 4),
+        table: || v620_73_04::TABLE,
     },
 ];
 
