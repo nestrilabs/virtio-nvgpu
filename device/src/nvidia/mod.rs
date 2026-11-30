@@ -335,6 +335,65 @@ pub struct NvidiaBackend {
     /// `crate::vram`. `Vram::new(None)` is no limit, which is what a VMM that
     /// never sets one gets.
     vram: crate::vram::Vram,
+    /// Host NVIDIA PCI memory BARs, used to distinguish MMIO/VRAM from system RAM
+    /// when `NV_ESC_RM_MAP_MEMORY` leaves `CACHING_TYPE_CACHED` (0) in flags.
+    pci_bars: Vec<PciBar>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PciBar {
+    start: u64,
+    end: u64,
+    prefetch: bool,
+}
+
+fn discover_nvidia_pci_bars() -> Vec<PciBar> {
+    const IORESOURCE_MEM: u64 = 0x0000_0200;
+    const IORESOURCE_PREFETCH: u64 = 0x0000_2000;
+
+    let mut bars = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return bars;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(vendor) = std::fs::read_to_string(path.join("vendor")) else {
+            continue;
+        };
+        if vendor.trim() != "0x10de" {
+            continue;
+        }
+        let Ok(resource) = std::fs::read_to_string(path.join("resource")) else {
+            continue;
+        };
+        for line in resource.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(s), Some(e), Some(f)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let parse_hex = |v: &str| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok();
+            let (Some(start), Some(end), Some(flags)) = (parse_hex(s), parse_hex(e), parse_hex(f))
+            else {
+                continue;
+            };
+            if (flags & IORESOURCE_MEM) != 0 && end > start {
+                bars.push(PciBar {
+                    start,
+                    end,
+                    prefetch: (flags & IORESOURCE_PREFETCH) != 0,
+                });
+            }
+        }
+    }
+    bars
+}
+
+pub(super) fn pgprot_to_wire(p: crate::shm::PgprotKind) -> u32 {
+    match p {
+        crate::shm::PgprotKind::WriteBack => MMAP_PGPROT_WRITEBACK,
+        crate::shm::PgprotKind::WriteCombine => MMAP_PGPROT_WRITECOMBINE,
+        crate::shm::PgprotKind::Uncached => MMAP_PGPROT_UNCACHED,
+    }
 }
 
 /// A placement the guest can hand back, and everything needed to undo it.
@@ -411,7 +470,18 @@ impl NvidiaBackend {
             driver: None,
             abi: None,
             host: Box::new(RealHost),
+            pci_bars: discover_nvidia_pci_bars(),
         }
+    }
+
+    /// Classify a host physical address returned by `NV_ESC_RM_MAP_MEMORY`:
+    /// `Some(false)` for non-prefetchable MMIO BARs (e.g. BAR0 registers),
+    /// `Some(true)` for prefetchable BARs (VRAM/doorbells), or `None` for RAM.
+    pub(super) fn classify_bar_addr(&self, addr: u64) -> Option<bool> {
+        self.pci_bars
+            .iter()
+            .find(|b| addr >= b.start && addr <= b.end)
+            .map(|b| b.prefetch)
     }
 
     /// Send every forwarded ioctl to `host` instead of the host driver.

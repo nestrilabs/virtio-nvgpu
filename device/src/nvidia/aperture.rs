@@ -172,7 +172,7 @@ impl NvidiaBackend {
                 guest_phys_addr: pool.offset,
                 size: pool.len,
                 mapping_id: id,
-                padding: 0,
+                pgprot: MMAP_PGPROT_WRITEBACK,
             },
         );
         off

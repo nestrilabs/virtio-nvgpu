@@ -238,12 +238,17 @@ struct nvgpu_mmap_req {
   __le32 padding;
 } __packed;
 
+#define NVGPU_MMAP_PGPROT_DEFAULT      0
+#define NVGPU_MMAP_PGPROT_WRITEBACK    1
+#define NVGPU_MMAP_PGPROT_WRITECOMBINE 2
+#define NVGPU_MMAP_PGPROT_UNCACHED     3
+
 struct nvgpu_mmap_resp {
   struct nvgpu_msg_hdr hdr;
   __le64 guest_phys_addr;
   __le64 size;
   __le32 mapping_id;
-  __le32 padding;
+  __le32 pgprot;
 } __packed;
 
 struct nvgpu_munmap_req {
@@ -3056,7 +3061,18 @@ static int nvgpu_mmap(struct file *filp, struct vm_area_struct *vma) {
     goto out;
   }
 
-  vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+  switch (le32_to_cpu(resp->pgprot)) {
+  case NVGPU_MMAP_PGPROT_WRITEBACK:
+    break;
+  case NVGPU_MMAP_PGPROT_UNCACHED:
+    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+    break;
+  case NVGPU_MMAP_PGPROT_WRITECOMBINE:
+  case NVGPU_MMAP_PGPROT_DEFAULT:
+  default:
+    vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+    break;
+  }
 
   /*
    * What the backend returns is an offset within the shared window, not a

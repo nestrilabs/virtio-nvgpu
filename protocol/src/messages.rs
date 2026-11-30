@@ -275,6 +275,11 @@ pub struct MmapReq {
     pub padding: u32,
 }
 
+pub const MMAP_PGPROT_DEFAULT: u32 = 0;
+pub const MMAP_PGPROT_WRITEBACK: u32 = 1;
+pub const MMAP_PGPROT_WRITECOMBINE: u32 = 2;
+pub const MMAP_PGPROT_UNCACHED: u32 = 3;
+
 /// Response payload for `MsgType::Mmap`, following a `MsgHeader`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -284,7 +289,8 @@ pub struct MmapResp {
     pub size: u64,
     /// Identifier the guest passes back to `Munmap`.
     pub mapping_id: u32,
-    pub padding: u32,
+    /// Caching attribute for the guest VMA (`MMAP_PGPROT_*`; 0 = legacy write-combine).
+    pub pgprot: u32,
 }
 
 /// Request payload for `MsgType::Munmap`, following a `MsgHeader`.

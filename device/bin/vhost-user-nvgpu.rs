@@ -384,6 +384,7 @@ fn event_pump(
     let mut last_retry = Instant::now();
     let mut last_full_warn = Instant::now() - Duration::from_secs(10);
     let mut full_hits = 0u64;
+    let mut drained_hits = 0usize;
     const RETRY: Duration = Duration::from_millis(1);
     const FULL_WARN_INTERVAL: Duration = Duration::from_secs(5);
     const CONTROL: u64 = u64::MAX;
@@ -453,6 +454,7 @@ fn event_pump(
         // Deliver edges that hit a full event virtqueue before checking host
         // poll() again: dataless NVIDIA events are cleared by the first poll.
         let mut pushed = undelivered.drain_with(&watched, |h| push_event_no_kick(&vring, &mem, h));
+        drained_hits += pushed;
 
         // A successful delivery is consumed by the guest's poll(), not by
         // the host fd. Keep its paced retry until host readiness clears.
@@ -533,10 +535,11 @@ fn event_pump(
                     full_hits += 1;
                     if last_full_warn.elapsed() >= FULL_WARN_INTERVAL {
                         log::warn!(
-                            "event pump: event_vq full ({full_hits} deferred, pending={})",
+                            "event pump: event_vq full ({full_hits} deferred, {drained_hits} drained, pending={}, last_handle={handle})",
                             undelivered.len()
                         );
                         full_hits = 0;
+                        drained_hits = 0;
                         last_full_warn = Instant::now();
                     }
                 } else {

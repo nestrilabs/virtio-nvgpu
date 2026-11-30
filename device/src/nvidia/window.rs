@@ -65,7 +65,11 @@ impl NvidiaBackend {
         // assigns that, and this crate names no VMM -- but the guest driver
         // does, because it reads the window's address out of its own device.
         // It adds the two.
-        let (offset, length) = (entry.region.offset, entry.region.length);
+        let (offset, length, pgprot) = (
+            entry.region.offset,
+            entry.region.length,
+            pgprot_to_wire(entry.region.pgprot),
+        );
         // A mapping is rarely a whole number of pages -- the usermode aperture
         // is 0xc70 bytes -- and mmap always covers whole pages, so the guest
         // asking for more than the mapping holds is the normal case and not an
@@ -92,7 +96,7 @@ impl NvidiaBackend {
                 guest_phys_addr: offset,
                 size: mapped_pages,
                 mapping_id: 0,
-                padding: 0,
+                pgprot,
             },
         );
         log::debug!("mmap: window offset {offset:#x}+{length:#x}");
@@ -111,11 +115,10 @@ impl NvidiaBackend {
             Err(_) => return self.write_error_resp(resp_buf, Status::BadHandle, 0, libc::ENOENT),
         };
 
-        // Caching follows the device, which is the same rule the recorded path
-        // reaches through the flags RM returns: the control device carries
-        // system memory, and a GPU device carries the card's own.
+        let length = size.max(4096);
         let kind = self.handle_kinds.get(&handle).copied();
         let pgprot = match kind {
+            Some(DeviceKind::Gpu(_)) if length <= 0x10000 => crate::shm::PgprotKind::Uncached,
             Some(DeviceKind::Gpu(_)) | Some(DeviceKind::Dri(_)) => {
                 crate::shm::PgprotKind::WriteCombine
             }
@@ -148,7 +151,7 @@ impl NvidiaBackend {
                         guest_phys_addr: offset,
                         size: length.div_ceil(4096) * 4096,
                         mapping_id: id,
-                        padding: 0,
+                        pgprot: pgprot_to_wire(live.region.pgprot),
                     },
                 );
                 return off;
@@ -160,7 +163,6 @@ impl NvidiaBackend {
             return self.write_error_resp(resp_buf, Status::IoctlFailed, 0, libc::ENOTSUP);
         };
 
-        let length = size.max(4096);
         let region = match self.shm.alloc(length, pgprot) {
             Ok(r) => r,
             Err(e) => {
@@ -221,7 +223,7 @@ impl NvidiaBackend {
                 guest_phys_addr: offset,
                 size: length.div_ceil(4096) * 4096,
                 mapping_id: id,
-                padding: 0,
+                pgprot: pgprot_to_wire(pgprot),
             },
         );
         off

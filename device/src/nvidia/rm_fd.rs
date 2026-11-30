@@ -80,7 +80,7 @@ impl NvidiaBackend {
     }
 
     pub(super) fn dispatch_update_device_mapping_info(
-        &self,
+        &mut self,
         cookie: u64,
         host_fd: RawFd,
         request: u64,
@@ -114,7 +114,11 @@ impl NvidiaBackend {
         // Look up the mapping by scanning active_maps for matching hMemory,
         // since the guest's "old" address won't match any host address.
         let mut host_old = old_cpu_addr;
-        if let Some(entry) = self.active_maps.find_by_object(h_client, h_memory) {
+        if let Some(entry) = self
+            .active_maps
+            .find_by_addr(old_cpu_addr)
+            .or_else(|| self.active_maps.find_by_object(h_client, h_memory))
+        {
             host_old = entry.host_p_linear_address;
             log::debug!(
                 "UPDATE_DEVICE_MAPPING_INFO: translated old {:#x} → host {:#x}",
@@ -139,6 +143,11 @@ impl NvidiaBackend {
 
         let status = u32::from_le_bytes(param_buf[32..36].try_into().unwrap());
         log::debug!("UPDATE_DEVICE_MAPPING_INFO: host status=0x{:x}", status);
+
+        if status == 0 && new_cpu_addr != 0 {
+            self.active_maps
+                .record_alias(h_client, h_memory, old_cpu_addr, new_cpu_addr);
+        }
 
         // Zero out the addresses before sending back to guest
         param_buf[16..24].copy_from_slice(&0u64.to_le_bytes());
@@ -259,17 +268,38 @@ impl NvidiaBackend {
                 .unwrap(),
         );
 
-        // --- Step 4: Determine pgprot from caching type ---
+        let host_p_linear = u64::from_le_bytes(param_buf[32..40].try_into().unwrap());
+        let h_client = u32::from_le_bytes(param_buf[0..4].try_into().unwrap());
+        let h_memory = u32::from_le_bytes(param_buf[8..12].try_into().unwrap());
+
+        // --- Step 4: Determine pgprot from caching type and physical range ---
         //
-        // The host driver may have updated the caching type in flags after
-        // the ioctl (see nvproxy's rmMapMemory comment about this).
+        // The host driver often leaves `CACHING_TYPE_CACHED` (0) in flags even
+        // when the mapped object lives in PCI BAR0 (MMIO registers) or BAR1
+        // (VRAM/doorbells). System RAM mapped through `/dev/nvidiactl` or
+        // `/dev/nvidia0` stays write-back so CPU stores without `sfence` remain
+        // coherent with GPU DMA, while BAR0 registers get uncached and BAR1
+        // gets uncached (small doorbell windows) or write-combine (VRAM).
 
         let caching_type = (flags >> FLAGS_CACHING_TYPE_SHIFT) & FLAGS_CACHING_TYPE_MASK;
 
         let pgprot = match caching_type {
-            CACHING_TYPE_CACHED | CACHING_TYPE_WRITEBACK => PgprotKind::WriteBack,
-            CACHING_TYPE_WRITECOMBINED | CACHING_TYPE_DEFAULT => PgprotKind::WriteCombine,
             CACHING_TYPE_UNCACHED | CACHING_TYPE_UNCACHED_WEAK => PgprotKind::Uncached,
+            CACHING_TYPE_WRITECOMBINED => PgprotKind::WriteCombine,
+            CACHING_TYPE_WRITEBACK => PgprotKind::WriteBack,
+            CACHING_TYPE_CACHED | CACHING_TYPE_DEFAULT => {
+                match self.classify_bar_addr(host_p_linear) {
+                    Some(false) => PgprotKind::Uncached,
+                    Some(true) => {
+                        if length <= 0x10000 {
+                            PgprotKind::Uncached
+                        } else {
+                            PgprotKind::WriteCombine
+                        }
+                    }
+                    None => PgprotKind::WriteBack,
+                }
+            }
             other => {
                 log::warn!(
                     "NV_ESC_RM_MAP_MEMORY: unknown caching type {}, defaulting to UC",
@@ -321,9 +351,6 @@ impl NvidiaBackend {
         // mapping". We send back what RM_MAP_MEMORY left in the field, which
         // makes NV_ESC_RM_UNMAP_MEMORY return NV_OK -- but does not release the
         // mapping: see repeated_map_unmap_does_not_exhaust_the_zone.
-        let host_p_linear = u64::from_le_bytes(param_buf[32..40].try_into().unwrap());
-        let h_client = u32::from_le_bytes(param_buf[0..4].try_into().unwrap());
-        let h_memory = u32::from_le_bytes(param_buf[8..12].try_into().unwrap());
 
         // The handle is the key the mmap that follows will be found by, so it
         // is the one field worth naming in the log: a mapping that is armed
@@ -408,10 +435,12 @@ impl NvidiaBackend {
                 return self.write_ioctl_resp(resp_buf, cookie, &param_buf);
             }
         };
+        let shm_offset = entry.region.offset;
 
         log::debug!(
-            "UNMAP_MEMORY: shm_off={:#x} → host_va={:#x} (client={:#x}, mem={:#x})",
+            "UNMAP_MEMORY: key={:#x} shm_off={:#x} → host_va={:#x} (client={:#x}, mem={:#x})",
             guest_linear,
+            shm_offset,
             entry.host_p_linear_address,
             h_client,
             h_memory
@@ -423,8 +452,8 @@ impl NvidiaBackend {
 
         if let Err(errno) = self.host.ioctl(host_fd, request, &mut param_buf) {
             log::warn!("UNMAP_MEMORY: host ioctl failed: errno={}", errno);
-            // Restore the entry since unmap didn't happen
-            self.active_maps.insert(guest_linear, entry);
+            // Restore the entry under its SHM offset since unmap didn't happen
+            self.active_maps.insert(shm_offset, entry);
             return self.write_error_resp(resp_buf, Status::IoctlFailed, cookie, errno);
         }
 
@@ -443,7 +472,7 @@ impl NvidiaBackend {
                 "UNMAP_MEMORY: host RM status 0x{:x}, restoring mapping",
                 status
             );
-            self.active_maps.insert(guest_linear, entry);
+            self.active_maps.insert(shm_offset, entry);
         }
 
         // Zero pLinearAddress in response — guest doesn't need it
