@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ use vhost::vhost_user::{Backend, VhostUserFrontendReqHandler};
 use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT};
 use virtio_bindings::bindings::virtio_config::{VIRTIO_F_NOTIFY_ON_EMPTY, VIRTIO_F_VERSION_1};
 use virtio_bindings::bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use virtio_queue::QueueOwnedT;
+use virtio_queue::{QueueOwnedT, QueueT};
 use vm_memory::{
     Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryBackend,
     GuestMemoryLoadGuard, GuestMemoryMmap, GuestMemoryRegion,
@@ -281,6 +282,20 @@ fn push_event_no_kick(
     written > 0
 }
 
+/// Read the guest's current `avail->idx` on the event virtqueue, if ready.
+fn event_avail_idx(vring: &VringRwLock, mem: &GuestMemoryAtomic<GuestMemoryMmap>) -> Option<u16> {
+    let guard = mem.memory();
+    let vr = vring.get_ref();
+    let queue = vr.get_queue();
+    if !queue.ready() {
+        return None;
+    }
+    queue
+        .avail_idx(&*guard, Ordering::Acquire)
+        .ok()
+        .map(|idx| idx.0)
+}
+
 #[allow(dead_code)]
 fn push_event(vring: &VringRwLock, mem: &GuestMemoryAtomic<GuestMemoryMmap>, handle: u32) -> bool {
     let ok = push_event_no_kick(vring, mem, handle);
@@ -304,7 +319,7 @@ impl UndeliveredQueue {
     }
 
     fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.set.is_empty()
     }
 
     fn len(&self) -> usize {
@@ -337,6 +352,47 @@ impl UndeliveredQueue {
                 self.set.remove(&handle);
                 pushed += 1;
             } else {
+                break;
+            }
+        }
+        if self.order.len() > self.set.len().saturating_mul(2) + 64 {
+            let set = &self.set;
+            self.order.retain(|h| set.contains(h));
+        }
+        pushed
+    }
+
+    /// Drain handles that are not already in flight on `event_vq`, leaving any
+    /// still-in-flight handles queued for when the guest advances `avail->idx`.
+    fn drain_not_in_flight<F>(
+        &mut self,
+        watched: &HashMap<u64, OwnedFd>,
+        in_flight: &mut HashSet<u64>,
+        mut push: F,
+    ) -> usize
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut pushed = 0usize;
+        let count = self.order.len();
+        for _ in 0..count {
+            let Some(handle) = self.order.pop_front() else {
+                break;
+            };
+            if !self.set.contains(&handle) || !watched.contains_key(&handle) {
+                self.set.remove(&handle);
+                continue;
+            }
+            if in_flight.contains(&handle) {
+                self.order.push_back(handle);
+                continue;
+            }
+            if push(handle as u32) {
+                self.set.remove(&handle);
+                in_flight.insert(handle);
+                pushed += 1;
+            } else {
+                self.order.push_front(handle);
                 break;
             }
         }
@@ -381,6 +437,9 @@ fn event_pump(
     let mut watched: HashMap<u64, OwnedFd> = HashMap::new();
     let mut ready: HashMap<u64, Instant> = HashMap::new();
     let mut undelivered = UndeliveredQueue::new();
+    let mut coalesced = UndeliveredQueue::new();
+    let mut in_flight: HashSet<u64> = HashSet::new();
+    let mut last_avail: Option<u16> = None;
     let mut last_retry = Instant::now();
     let mut last_full_warn = Instant::now() - Duration::from_secs(10);
     let mut full_hits = 0u64;
@@ -440,9 +499,12 @@ fn event_pump(
                     }
                 }
                 Ok(Watch::Remove(handle)) => {
-                    ready.remove(&(handle as u64));
-                    undelivered.remove(handle as u64);
-                    if let Some(fd) = watched.remove(&(handle as u64)) {
+                    let key = handle as u64;
+                    ready.remove(&key);
+                    undelivered.remove(key);
+                    coalesced.remove(key);
+                    in_flight.remove(&key);
+                    if let Some(fd) = watched.remove(&key) {
                         ctl(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), handle);
                     }
                 }
@@ -451,10 +513,43 @@ fn event_pump(
             }
         }
 
+        // The guest reposts each consumed event buffer onto event_vq, advancing
+        // avail->idx. Once avail->idx moves, handles that already had an event
+        // in flight can be delivered again without piling duplicate notifications
+        // for a hot handle onto the ring between guest IRQs.
+        let cur_avail = event_avail_idx(&vring, &mem);
+        if cur_avail != last_avail {
+            in_flight.clear();
+            last_avail = cur_avail;
+        }
+
         // Deliver edges that hit a full event virtqueue before checking host
         // poll() again: dataless NVIDIA events are cleared by the first poll.
-        let mut pushed = undelivered.drain_with(&watched, |h| push_event_no_kick(&vring, &mem, h));
+        let mut pushed = undelivered.drain_with(&watched, |h| {
+            if push_event_no_kick(&vring, &mem, h) {
+                let key = h as u64;
+                in_flight.insert(key);
+                coalesced.remove(key);
+                ready.insert(key, Instant::now());
+                true
+            } else {
+                false
+            }
+        });
         drained_hits += pushed;
+
+        // Deliver edges coalesced while their handle already had an unconsumed
+        // notification in flight on event_vq.
+        if undelivered.is_empty() && !coalesced.is_empty() {
+            pushed += coalesced.drain_not_in_flight(&watched, &mut in_flight, |h| {
+                if push_event_no_kick(&vring, &mem, h) {
+                    ready.insert(h as u64, Instant::now());
+                    true
+                } else {
+                    false
+                }
+            });
+        }
 
         // A successful delivery is consumed by the guest's poll(), not by
         // the host fd. Keep its paced retry until host readiness clears.
@@ -479,11 +574,15 @@ fn event_pump(
                     }
                     if n > 0 && pfd.revents & libc::POLLIN != 0 {
                         *delivered_at = Instant::now();
-                        if !undelivered.is_empty()
+                        if in_flight.contains(&handle) {
+                            coalesced.push(handle);
+                        } else if !undelivered.is_empty()
                             || !push_event_no_kick(&vring, &mem, handle as u32)
                         {
                             undelivered.push(handle);
                         } else {
+                            in_flight.insert(handle);
+                            coalesced.remove(handle);
                             pushed += 1;
                         }
                         return true;
@@ -503,7 +602,7 @@ fn event_pump(
                 epfd.as_raw_fd(),
                 events.as_mut_ptr(),
                 events.len() as i32,
-                if ready.is_empty() && undelivered.is_empty() {
+                if ready.is_empty() && undelivered.is_empty() && coalesced.is_empty() {
                     -1
                 } else {
                     RETRY.as_millis() as i32
@@ -519,6 +618,12 @@ fn event_pump(
             return;
         }
 
+        let cur_avail = event_avail_idx(&vring, &mem);
+        if cur_avail != last_avail {
+            in_flight.clear();
+            last_avail = cur_avail;
+        }
+
         let mut epoll_pushed = 0usize;
         for ev in events.iter().take(n as usize) {
             if { ev.u64 } == CONTROL {
@@ -530,7 +635,9 @@ fn event_pump(
             let handle = { ev.u64 } as u32;
             let key = handle as u64;
             if watched.contains_key(&key) {
-                if !undelivered.is_empty() || !push_event_no_kick(&vring, &mem, handle) {
+                if in_flight.contains(&key) {
+                    coalesced.push(key);
+                } else if !undelivered.is_empty() || !push_event_no_kick(&vring, &mem, handle) {
                     undelivered.push(key);
                     full_hits += 1;
                     if last_full_warn.elapsed() >= FULL_WARN_INTERVAL {
@@ -543,6 +650,8 @@ fn event_pump(
                         last_full_warn = Instant::now();
                     }
                 } else {
+                    in_flight.insert(key);
+                    coalesced.remove(key);
                     epoll_pushed += 1;
                 }
                 ready.insert(key, Instant::now());
@@ -1174,6 +1283,68 @@ mod tests {
         stopped
             .recv_timeout(Duration::from_secs(2))
             .expect("quiet pump did not stop");
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn hot_handle_deduplicates_in_flight_events_until_guest_reposts() {
+        let (mem, vring) = queue();
+        let wake = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let hot = EventFd::new(EFD_NONBLOCK).unwrap();
+        let other = EventFd::new(EFD_NONBLOCK).unwrap();
+        let (tx, rx) = channel();
+        let control = EventControl {
+            tx: Some(tx),
+            wake: wake.clone(),
+        };
+        let pump_mem = mem.clone();
+        let pump_vring = vring.clone();
+        let pump = std::thread::spawn(move || event_pump(rx, wake, pump_vring, pump_mem));
+
+        let guard = mem.memory();
+        for index in 0..8u16 {
+            descriptor(&guard, index, 0x4000 + u64::from(index) * 256, 16, 2, 0);
+            post(&guard, index, index);
+        }
+        control.send(Watch::Add(7, unsafe {
+            OwnedFd::from_raw_fd(hot.try_clone().unwrap().into_raw_fd())
+        }));
+        control.send(Watch::Add(8, unsafe {
+            OwnedFd::from_raw_fd(other.try_clone().unwrap().into_raw_fd())
+        }));
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Burst edges on handle 7 while avail->idx stays unchanged: only one
+        // slot may be consumed, never filling the 8-slot ring with duplicates.
+        for _ in 0..25 {
+            hot.write(1).unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        wait_used(&guard, 1);
+        assert_eq!(used(&guard), 1);
+        assert_eq!(guard.read_obj::<u32>(GuestAddress(0x4004)).unwrap(), 7);
+
+        // Another handle must still deliver immediately into the remaining slots.
+        other.write(1).unwrap();
+        wait_used(&guard, 2);
+        assert_eq!(used(&guard), 2);
+        assert_eq!(guard.read_obj::<u32>(GuestAddress(0x4104)).unwrap(), 8);
+
+        // Clear both host fds, then simulate the guest reposting a buffer
+        // without kicking (as EVENT_IDX does when the ring was not full).
+        hot.read().unwrap();
+        other.read().unwrap();
+        descriptor(&guard, 0, 0x4000, 16, 2, 0);
+        post(&guard, 8, 0);
+        wait_used(&guard, 3);
+        assert_eq!(guard.read_obj::<u32>(GuestAddress(0x4204)).unwrap(), 7);
+
+        // Once quiet, no further notifications should be emitted.
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(used(&guard), 3);
+
+        drop(control);
         pump.join().unwrap();
     }
 
