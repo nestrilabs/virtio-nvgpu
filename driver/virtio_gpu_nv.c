@@ -1460,7 +1460,7 @@ static void nvgpu_ctrl_vq_cb(struct virtqueue *vq) {
  * that posts none simply never hears about a readable descriptor, which is
  * what every build before this one did.
  */
-#define NVGPU_EVENT_BUFS 16
+#define NVGPU_EVENT_BUFS 256
 
 struct nvgpu_event_buf {
   struct nvgpu_msg_hdr hdr;
@@ -1569,7 +1569,7 @@ static __poll_t nvgpu_poll(struct file *filp, struct poll_table_struct *wait) {
    * back to a full core. One report per event it is.
    */
   if (atomic_xchg(&nfd->pending, 0))
-    return EPOLLIN | EPOLLRDNORM;
+    return EPOLLIN | EPOLLRDNORM | EPOLLPRI;
   return 0;
 }
 
@@ -5539,17 +5539,21 @@ static int nvgpu_probe(struct virtio_device *vdev) {
    * negotiated and empty, so the host had no way to say a descriptor had
    * become readable and the guest's poll() had nothing to report.
    */
-  dev->event_bufs =
-      kcalloc(NVGPU_EVENT_BUFS, sizeof(*dev->event_bufs), GFP_KERNEL);
-  if (dev->event_bufs) {
-    int i;
+  {
+    unsigned int nbufs = min_t(unsigned int, NVGPU_EVENT_BUFS,
+                               virtqueue_get_vring_size(dev->event_vq));
 
-    for (i = 0; i < NVGPU_EVENT_BUFS; i++)
-      nvgpu_event_post(dev, &dev->event_bufs[i]);
-    virtqueue_kick(dev->event_vq);
-  } else {
-    dev_warn(&vdev->dev,
-             "virtio-gpu-nv: no event buffers; waits will not be woken\n");
+    dev->event_bufs = kcalloc(nbufs, sizeof(*dev->event_bufs), GFP_KERNEL);
+    if (dev->event_bufs) {
+      unsigned int i;
+
+      for (i = 0; i < nbufs; i++)
+        nvgpu_event_post(dev, &dev->event_bufs[i]);
+      virtqueue_kick(dev->event_vq);
+    } else {
+      dev_warn(&vdev->dev,
+               "virtio-gpu-nv: no event buffers; waits will not be woken\n");
+    }
   }
 
   /* Read config space written by the VMM at device creation */

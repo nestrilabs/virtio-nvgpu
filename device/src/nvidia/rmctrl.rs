@@ -138,12 +138,13 @@ pub(super) fn plan(
                 // A v0.1 guest derived its length from a table of its own, and
                 // for some controls derived it differently: it sends
                 // `engineCount` bytes where this table reads `engineCount`
-                // four-byte entries. Refusing that loses the control, and the
-                // module in a guest's rootfs cannot be fixed after the fact.
-                // What it sent is copied and the rest left zero -- wrong for
-                // that caller if its table was wrong, and no less safe here,
-                // because the length RM reads is this backend's either way.
-                Some((bytes, Source::Legacy)) if bytes.len() <= len => {}
+                // four-byte entries, or for NV2080_CTRL_CMD_GPU_GET_ENGINES
+                // (`0x20800123`) sends `engineCount * 8` (`info_style = true` in
+                // `nvgpu_v1v2_rewrites.h`) where this table reads `engineCount * 4`.
+                // Refusing that loses the control, and the module in a guest's
+                // rootfs cannot be fixed after the fact.
+                Some((bytes, Source::Legacy))
+                    if bytes.len() <= len || (entry.cmd == 0x20800123 && bytes.len() == len * 2) => {}
                 Some((_, Source::Legacy)) => return Err(NV_ERR_NOT_SUPPORTED),
             }
         }
@@ -213,8 +214,11 @@ impl<'a> Embedded<'a> {
             if slot.copy_in
                 && let Some((bytes, _)) = sent(segs, legacy, slot.ptr_offset)
             {
-                // `plan` refused any length but this one.
-                buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+                // `plan` guarantees `bytes.len() <= slot.len`, except for the
+                // v0.1 `0x20800123` (`info_style = true`) over-read where only
+                // the leading `slot.len` bytes hold the caller's u32 array.
+                let n = bytes.len().min(slot.len);
+                buf.as_mut_slice()[..n].copy_from_slice(&bytes[..n]);
             }
 
             let saved: [u8; 8] = params[slot.ptr_offset..slot.ptr_offset + 8]
@@ -464,6 +468,32 @@ mod tests {
             plan(&e, &p, None, Some((8, &long))),
             Err(NV_ERR_NOT_SUPPORTED)
         );
+
+        // Except 0x20800123 (GPU_GET_ENGINES), where the v0.1 rewrite table
+        // has info_style=true (count * 8) for a u32 list (count * 4).
+        let get_engines = RmCtrlEntry {
+            cmd: 0x20800123,
+            params_size: 16,
+            refuse: false,
+            ptrs: &[EmbeddedPtr {
+                ptr_offset: 8,
+                count: Count::Field {
+                    offset: 0,
+                    width: 4,
+                },
+                elem_size: 4,
+                copy_in: true,
+                copy_out: true,
+            }],
+        };
+        let mut p_eng = block(16, 2, 8);
+        let mut legacy_eng = [0u8; 16];
+        legacy_eng[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let slots = plan(&get_engines, &p_eng, None, Some((8, &legacy_eng))).expect("served");
+        assert_eq!(slots[0].len, 8);
+        let emb = Embedded::install(&slots, &mut p_eng, None, Some((8, &legacy_eng)), &pool)
+            .expect("install");
+        assert_eq!(emb.reply()[0].1, &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

@@ -195,6 +195,12 @@ pub struct ShmAllocator {
     uc: Zone,
     wc: Zone,
     wb: Zone,
+    /// When true, every caching type shares the single `uc` pool spanning the
+    /// whole window. Both the guest kernel (`pgprot_writecombine`) and the host
+    /// VMM slot treat all offsets identically, so partitioning the 1 GiB window
+    /// into separate fixed pools strands hundreds of MiB when a driver release
+    /// places all mappings in one caching class (e.g. `WriteBack` on 620.x).
+    unified: bool,
 
     /// Base pointer for MAP_FIXED operations.
     /// Initially points to the memfd mmap (self-owned fallback).
@@ -266,6 +272,7 @@ impl ShmAllocator {
             uc: Zone::new(uc_base, cfg.uc_size),
             wc: Zone::new(wc_base, cfg.wc_size),
             wb: Zone::new(wb_base, cfg.wb_size),
+            unified: false,
             base_ptr: memfd_ptr as *mut u8,
             memfd: Some(memfd),
             memfd_ptr: memfd_ptr as *mut u8,
@@ -274,8 +281,16 @@ impl ShmAllocator {
         }
     }
 
+    /// 1 GiB shared window where all caching classes draw from a single pool.
     pub fn with_default_zones() -> Self {
-        Self::new(ZoneConfig::default_1gib())
+        let total = ZoneConfig::default_1gib().total();
+        let mut alloc = Self::new(ZoneConfig {
+            uc_size: total,
+            wc_size: 0,
+            wb_size: 0,
+        });
+        alloc.unified = true;
+        alloc
     }
 
     /// Override the base pointer used for MAP_FIXED operations.
@@ -288,12 +303,19 @@ impl ShmAllocator {
         self.base_ptr = ptr;
     }
 
-    pub fn alloc(&mut self, length: u64, pgprot: PgprotKind) -> Result<ShmRegion> {
-        let zone = match pgprot {
+    fn zone_mut(&mut self, pgprot: PgprotKind) -> &mut Zone {
+        if self.unified {
+            return &mut self.uc;
+        }
+        match pgprot {
             PgprotKind::Uncached => &mut self.uc,
             PgprotKind::WriteCombine => &mut self.wc,
             PgprotKind::WriteBack => &mut self.wb,
-        };
+        }
+    }
+
+    pub fn alloc(&mut self, length: u64, pgprot: PgprotKind) -> Result<ShmRegion> {
+        let zone = self.zone_mut(pgprot);
 
         match zone.alloc(length) {
             Some(offset) => Ok(ShmRegion {
@@ -331,11 +353,7 @@ impl ShmAllocator {
         // range must never be left without backing.
         unsafe { self.unmap_host_fd(region.offset, len)? };
 
-        let zone = match region.pgprot {
-            PgprotKind::Uncached => &mut self.uc,
-            PgprotKind::WriteCombine => &mut self.wc,
-            PgprotKind::WriteBack => &mut self.wb,
-        };
+        let zone = self.zone_mut(region.pgprot);
         if !zone.free_extent(region.offset, len) {
             return Err(DeviceError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -350,6 +368,10 @@ impl ShmAllocator {
 
     /// Free bytes remaining in each zone, as `(uc, wc, wb)`.
     pub fn free_bytes(&self) -> (u64, u64, u64) {
+        if self.unified {
+            let f = self.uc.free_bytes();
+            return (f, f, f);
+        }
         (
             self.uc.free_bytes(),
             self.wc.free_bytes(),
@@ -359,6 +381,10 @@ impl ShmAllocator {
 
     /// Largest single allocation each zone could still satisfy.
     pub fn largest_free(&self) -> (u64, u64, u64) {
+        if self.unified {
+            let l = self.uc.largest_free();
+            return (l, l, l);
+        }
         (
             self.uc.largest_free(),
             self.wc.largest_free(),
@@ -591,6 +617,22 @@ mod tests {
         }
 
         unsafe { libc::close(host_fd) };
+    }
+
+    #[test]
+    fn default_zones_share_full_1gib_window() {
+        let mut a = ShmAllocator::with_default_zones();
+        let big_wb = a.alloc(512 * 1024 * 1024, PgprotKind::WriteBack).unwrap();
+        let med_wb = a.alloc(128 * 1024 * 1024, PgprotKind::WriteBack).unwrap();
+        let wc = a.alloc(128 * 1024 * 1024, PgprotKind::WriteCombine).unwrap();
+        let uc = a.alloc(64 * 1024 * 1024, PgprotKind::Uncached).unwrap();
+        assert_eq!(a.free_bytes(), (192 * 1024 * 1024, 192 * 1024 * 1024, 192 * 1024 * 1024));
+        a.free(&big_wb).unwrap();
+        a.free(&med_wb).unwrap();
+        a.free(&wc).unwrap();
+        a.free(&uc).unwrap();
+        let full = 1024 * 1024 * 1024;
+        assert_eq!(a.free_bytes(), (full, full, full));
     }
 }
 

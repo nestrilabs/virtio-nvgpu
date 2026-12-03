@@ -16,7 +16,7 @@
 //! Guest memory must be shared (`memory-backend-memfd,share=on`) or the backend
 //! cannot read the request the guest wrote.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -240,7 +240,11 @@ fn event_ready_bytes(handle: u32) -> [u8; size_of::<MsgHeader>()] {
 /// Returns false when the guest has posted none, which is the normal state of
 /// a guest whose driver predates this queue having a use -- and a reason to
 /// retain the notification for a later queue kick rather than to fail.
-fn push_event(vring: &VringRwLock, mem: &GuestMemoryAtomic<GuestMemoryMmap>, handle: u32) -> bool {
+fn push_event_no_kick(
+    vring: &VringRwLock,
+    mem: &GuestMemoryAtomic<GuestMemoryMmap>,
+    handle: u32,
+) -> bool {
     let guard = mem.memory();
     let mut vr = vring.get_mut();
     let chain = loop {
@@ -274,8 +278,74 @@ fn push_event(vring: &VringRwLock, mem: &GuestMemoryAtomic<GuestMemoryMmap>, han
     if vring.add_used(head, written as u32).is_err() {
         return false;
     }
-    let _ = vring.signal_used_queue();
     written > 0
+}
+
+#[allow(dead_code)]
+fn push_event(vring: &VringRwLock, mem: &GuestMemoryAtomic<GuestMemoryMmap>, handle: u32) -> bool {
+    let ok = push_event_no_kick(vring, mem, handle);
+    if ok {
+        let _ = vring.signal_used_queue();
+    }
+    ok
+}
+
+struct UndeliveredQueue {
+    order: VecDeque<u64>,
+    set: HashSet<u64>,
+}
+
+impl UndeliveredQueue {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    fn push(&mut self, handle: u64) {
+        if self.set.insert(handle) {
+            self.order.push_back(handle);
+        }
+    }
+
+    fn remove(&mut self, handle: u64) {
+        self.set.remove(&handle);
+    }
+
+    fn drain_with<F>(&mut self, watched: &HashMap<u64, OwnedFd>, mut push: F) -> usize
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut pushed = 0usize;
+        while let Some(&handle) = self.order.front() {
+            if !self.set.contains(&handle) || !watched.contains_key(&handle) {
+                self.order.pop_front();
+                self.set.remove(&handle);
+                continue;
+            }
+            if push(handle as u32) {
+                self.order.pop_front();
+                self.set.remove(&handle);
+                pushed += 1;
+            } else {
+                break;
+            }
+        }
+        if self.order.len() > self.set.len().saturating_mul(2) + 64 {
+            let set = &self.set;
+            self.order.retain(|h| set.contains(h));
+        }
+        pushed
+    }
 }
 
 /// Watch the host's descriptors and tell the guest when one has something to
@@ -309,9 +379,13 @@ fn event_pump(
     let epfd = unsafe { OwnedFd::from_raw_fd(epfd) };
 
     let mut watched: HashMap<u64, OwnedFd> = HashMap::new();
-    let mut ready = HashSet::new();
+    let mut ready: HashMap<u64, Instant> = HashMap::new();
+    let mut undelivered = UndeliveredQueue::new();
     let mut last_retry = Instant::now();
+    let mut last_full_warn = Instant::now() - Duration::from_secs(10);
+    let mut full_hits = 0u64;
     const RETRY: Duration = Duration::from_millis(1);
+    const FULL_WARN_INTERVAL: Duration = Duration::from_secs(5);
     const CONTROL: u64 = u64::MAX;
     let mut control_event = libc::epoll_event {
         events: libc::EPOLLIN as u32,
@@ -356,10 +430,17 @@ fn event_pump(
                 Ok(Watch::Add(handle, fd)) => {
                     if ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), handle) == 0 {
                         watched.insert(handle as u64, fd);
+                    } else {
+                        log::warn!(
+                            "event pump: epoll_ctl ADD handle={handle} fd={}: {}",
+                            fd.as_raw_fd(),
+                            std::io::Error::last_os_error()
+                        );
                     }
                 }
                 Ok(Watch::Remove(handle)) => {
                     ready.remove(&(handle as u64));
+                    undelivered.remove(handle as u64);
                     if let Some(fd) = watched.remove(&(handle as u64)) {
                         ctl(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), handle);
                     }
@@ -369,11 +450,18 @@ fn event_pump(
             }
         }
 
+        // Deliver edges that hit a full event virtqueue before checking host
+        // poll() again: dataless NVIDIA events are cleared by the first poll.
+        let mut pushed = undelivered.drain_with(&watched, |h| push_event_no_kick(&vring, &mem, h));
+
         // A successful delivery is consumed by the guest's poll(), not by
         // the host fd. Keep its paced retry until host readiness clears.
         if last_retry.elapsed() >= RETRY {
             last_retry = Instant::now();
-            ready.retain(|&handle| {
+            ready.retain(|&handle, delivered_at| {
+                if delivered_at.elapsed() < RETRY {
+                    return true;
+                }
                 if let Some(fd) = watched.get(&handle) {
                     let mut pfd = libc::pollfd {
                         fd: fd.as_raw_fd(),
@@ -388,7 +476,14 @@ fn event_pump(
                         return true;
                     }
                     if n > 0 && pfd.revents & libc::POLLIN != 0 {
-                        push_event(&vring, &mem, handle as u32);
+                        *delivered_at = Instant::now();
+                        if !undelivered.is_empty()
+                            || !push_event_no_kick(&vring, &mem, handle as u32)
+                        {
+                            undelivered.push(handle);
+                        } else {
+                            pushed += 1;
+                        }
                         return true;
                     }
                 }
@@ -396,13 +491,17 @@ fn event_pump(
             });
         }
 
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+        if pushed > 0 {
+            let _ = vring.signal_used_queue();
+        }
+
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let n = unsafe {
             libc::epoll_wait(
                 epfd.as_raw_fd(),
                 events.as_mut_ptr(),
                 events.len() as i32,
-                if ready.is_empty() {
+                if ready.is_empty() && undelivered.is_empty() {
                     -1
                 } else {
                     RETRY.as_millis() as i32
@@ -418,6 +517,7 @@ fn event_pump(
             return;
         }
 
+        let mut epoll_pushed = 0usize;
         for ev in events.iter().take(n as usize) {
             if { ev.u64 } == CONTROL {
                 let _ = wake.read();
@@ -426,10 +526,27 @@ fn event_pump(
             // Copied out first: epoll_event is packed, so its field cannot be
             // borrowed.
             let handle = { ev.u64 } as u32;
-            if watched.contains_key(&(handle as u64)) {
-                push_event(&vring, &mem, handle);
-                ready.insert(handle as u64);
+            let key = handle as u64;
+            if watched.contains_key(&key) {
+                if !undelivered.is_empty() || !push_event_no_kick(&vring, &mem, handle) {
+                    undelivered.push(key);
+                    full_hits += 1;
+                    if last_full_warn.elapsed() >= FULL_WARN_INTERVAL {
+                        log::warn!(
+                            "event pump: event_vq full ({full_hits} deferred, pending={})",
+                            undelivered.len()
+                        );
+                        full_hits = 0;
+                        last_full_warn = Instant::now();
+                    }
+                } else {
+                    epoll_pushed += 1;
+                }
+                ready.insert(key, Instant::now());
             }
+        }
+        if epoll_pushed > 0 {
+            let _ = vring.signal_used_queue();
         }
     }
 }

@@ -367,6 +367,10 @@ pub enum AbiCheck {
 impl NvidiaBackend {
     /// Create a backend with a custom SHM zone config.
     pub fn new(cfg: ZoneConfig) -> Self {
+        Self::with_shm(ShmAllocator::new(cfg))
+    }
+
+    fn with_shm(shm: ShmAllocator) -> Self {
         Self {
             window: None,
             dri_maps: std::collections::HashMap::new(),
@@ -401,7 +405,7 @@ impl NvidiaBackend {
             current_handle: 0,
             current_data_len: 0,
             handles: HandleTable::new(),
-            shm: ShmAllocator::new(cfg),
+            shm,
             active_maps: crate::mmap::MmapContext::new(),
             handle_kinds: std::collections::HashMap::new(),
             driver: None,
@@ -415,9 +419,9 @@ impl NvidiaBackend {
         self.host = host;
     }
 
-    /// Create a backend with the default 256 MiB zone split.
+    /// Create a backend with the default unified 1 GiB shared window.
     pub fn with_default_zones() -> Self {
-        Self::new(ZoneConfig::default_1gib())
+        Self::with_shm(ShmAllocator::with_default_zones())
     }
 
     /// Total SHM BAR size (for VMM config space).
